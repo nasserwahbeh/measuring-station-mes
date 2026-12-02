@@ -36,7 +36,7 @@ Two distance sensors measure a part on a conveyor carrier. The difference betwee
 | Control | Siemens S7-1500 family PLC (CPU 1512SP F-1 PN) with a nine-state sequence |
 | Field | Distance sensors, RFID head, conveyor and stopper |
 
-This repository holds the planning level and the simulated PLC. The TIA Portal project is not included.
+This repository holds the planning level and the simulated PLC. The PLC program is described in [plc](plc/README.md).
 
 ## How it works
 

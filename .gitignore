@@ -5,3 +5,5 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
+*.zap16
+*.ap16
