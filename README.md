@@ -15,11 +15,11 @@ You need Python 3.11 or newer.
 ```bash
 git clone https://github.com/nasserwahbeh/measuring-station-mes.git
 cd measuring-station-mes
-pip install -r requirements.txt
+pip install -e .
 python -m mes --mock
 ```
 
-Pick a quantity and press **Submit Order**. The station steps through its cycle, and each result appears in the history and on the control chart.
+Pick a quantity and press **Submit order**. The station steps through its cycle, and each result appears in the history and on the control chart.
 
 To use a real station, run `python -m mes --endpoint opc.tcp://<plc-ip>:4840`.
 
@@ -44,10 +44,11 @@ This repository holds the planning level and the simulated PLC. The PLC program 
 flowchart LR
     GUI[Dashboard] --> OM[OrderManager]
     GUI --> QA[QualityAnalytics]
+    SM[StationMonitor<br>own thread] --> OM
+    SM --> QA
     OM --> DB[(SQLite)]
     QA --> DB
-    OM --> UA[OPCUAClient]
-    GUI --> UA
+    SM --> UA[OPCUAClient]
     UA <-->|OPC UA| PLC[PLC or simulated PLC]
 ```
 
@@ -57,6 +58,12 @@ flowchart LR
 4. The MES stores the result, updates OEE and the control chart, and pulses `MES_Ack`.
 5. The PLC releases the carrier and goes back to idle.
 
+The PLC connection lives in its own thread, so the dashboard never waits for it. When something goes wrong:
+
+- **The connection drops:** the MES raises one alarm and keeps reconnecting.
+- **The station stops mid-cycle, or the application closes:** the work order goes back in the queue and is measured again.
+- **A running work order is cancelled:** the station finishes its cycle, the result is discarded and the carrier is released.
+
 **The bug worth knowing about.** The first version sent `MES_Ack` once the station was idle again. In automatic mode the PLC only goes idle *after* the acknowledgement, so each side waited for the other and the order never finished. Acknowledging on the rising edge of `Measurement_Done` fixed it, and [a test](tests/test_station.py) now covers it.
 
 <details>
@@ -65,7 +72,7 @@ flowchart LR
 | Variable | Type | Written by | Meaning |
 | --- | --- | --- | --- |
 | `Station_Status` | Int | PLC | 0 idle, 1 carrier incoming, 2 RFID reading, 3 measuring, 4 evaluating, 5 RFID writing, 6 releasing, 7 error, 8 emergency stop |
-| `Operating_Mode` | Bool | PLC | True in automatic mode, where the PLC waits for `MES_Ack`. The dashboard shows it as Developer |
+| `Operating_Mode` | Bool | PLC | True in automatic mode, where the PLC waits for `MES_Ack` |
 | `Carrier_Present` | Bool | PLC | Carrier at the work position |
 | `Sensor1_mm`, `Sensor2_mm` | Real | PLC | Distance readings |
 | `Differential_mm` | Real | PLC | Difference between the readings |
@@ -85,17 +92,18 @@ In TIA Portal, enable the CPU's OPC UA server and make the block accessible from
 ## Tests
 
 ```bash
-pip install -r requirements-dev.txt
+pip install -e ".[dev]"
 pytest
 ruff check .
+mypy
 ```
 
-The tests cover scheduling, OEE and the control chart. They also run the real dashboard against the simulated PLC over an OPC UA connection.
+The tests cover scheduling, OEE, the control chart and the dashboard. They also run the MES against the simulated PLC over a real OPC UA connection, including a dropped connection and a PLC restart.
 
 ## Limits
 
-- The system was demonstrated on the physical station in April 2026. The simulated PLC was reworked and the automated tests were added afterwards, and that version has not been run on the hardware.
-- Cancelling a work order the station has already started only cancels it in the MES. The PLC finishes its cycle.
+- The system was demonstrated on the physical station in April 2026. The code was restructured and the automated tests were added afterwards, and this version has not been run on the hardware.
+- OEE covers the whole history. There are no shifts or planned breaks, so idle time lowers availability.
 - The OPC UA connection is unencrypted and has no login. Keep it on an isolated network.
 
 ## Credits

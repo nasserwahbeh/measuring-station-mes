@@ -1,12 +1,13 @@
-"""
-OPCUAClient module.
-
-Owns the OPC UA session with the PLC: reads station status and measurements,
-writes order parameters, and drives the start and acknowledge handshakes.
-"""
+"""OPC UA session with the PLC: reads the station, starts orders, acknowledges results."""
+import logging
 import time
+from concurrent.futures import CancelledError
+from dataclasses import dataclass
+from typing import Any
 
 from opcua import Client, ua
+
+logger = logging.getLogger(__name__)
 
 # S7-1500 CPUs expose user data blocks in this namespace.
 NAMESPACE_INDEX = 3
@@ -14,122 +15,139 @@ DATA_BLOCK = "OPCUA_data"
 TIMEOUT_SECONDS = 5
 PULSE_SECONDS = 0.1
 
-READ_NODES = [
+IDLE = 0
+STATION_STATES = {
+    IDLE: "Idle",
+    1: "Carrier incoming",
+    2: "RFID reading",
+    3: "Measuring",
+    4: "Evaluating",
+    5: "RFID writing",
+    6: "Releasing",
+    7: "Error",
+    8: "Emergency stop",
+}
+
+# In the order of the fields of StationReading.
+READ_NODES = (
     "Station_Status", "Operating_Mode", "Carrier_Present",
     "Sensor1_mm", "Sensor2_mm", "Differential_mm",
     "Pass_Fail", "Measurement_Done",
     "Error_Code", "Error_Active",
     "Pass_Count", "Fail_Count",
-]
+)
+WRITE_NODES = ("Order_ID", "Upper_Limit", "Lower_Limit", "Default_Diff", "Start_Order", "MES_Ack")
 
-WRITE_NODES = [
-    "Order_ID", "Upper_Limit", "Lower_Limit", "Default_Diff",
-    "Start_Order", "MES_Ack",
-]
-
-STATION_STATES = {
-    0: "Idle",
-    1: "Carrier_Incoming",
-    2: "RFID_Reading",
-    3: "Measuring",
-    4: "Evaluating",
-    5: "RFID_Writing",
-    6: "Releasing",
-    7: "Error",
-    8: "E_Stop",
-}
+CONNECTION_ERRORS = (ua.UaError, OSError, TimeoutError, CancelledError)
 
 
-def node_identifier(name):
+class StationError(Exception):
+    """The PLC could not be reached, or refused a request."""
+
+
+@dataclass(frozen=True)
+class StationReading:
+    """Everything the PLC reports, read in one request."""
+
+    state: int
+    is_automatic: bool
+    has_carrier: bool
+    sensor1_mm: float
+    sensor2_mm: float
+    differential_mm: float
+    is_pass: bool
+    is_measurement_done: bool
+    error_code: int
+    has_error: bool
+    pass_count: int
+    fail_count: int
+
+    @property
+    def state_name(self) -> str:
+        return STATION_STATES.get(self.state, f"Unknown ({self.state})")
+
+
+def node_identifier(name: str) -> str:
     """String identifier of a variable, quoted the way TIA Portal exports it."""
     return f'"{DATA_BLOCK}"."{name}"'
 
 
 class OPCUAClient:
-    def __init__(self, endpoint):
-        self.endpoint = endpoint
-        self.client = Client(endpoint, timeout=TIMEOUT_SECONDS)
-        self.nodes = {}
-        self.connected = False
+    """Every method raises StationError when the PLC does not answer."""
 
-    def connect(self):
-        """Open the session and look up every node the MES uses."""
-        self.client.connect()
-        self.nodes = {
-            name: self.client.get_node(f"ns={NAMESPACE_INDEX};s={node_identifier(name)}")
+    def __init__(self, endpoint: str) -> None:
+        self.endpoint = endpoint
+        self.connected = False
+        self._client: Client | None = None
+        self._nodes: dict[str, Any] = {}
+
+    def connect(self) -> None:
+        client = Client(self.endpoint, timeout=TIMEOUT_SECONDS)
+        try:
+            client.connect()
+        except CONNECTION_ERRORS as error:
+            raise StationError(f"Could not connect to {self.endpoint}: {error!r}") from error
+
+        self._client = client
+        self._nodes = {
+            name: client.get_node(f"ns={NAMESPACE_INDEX};s={node_identifier(name)}")
             for name in READ_NODES + WRITE_NODES
         }
         self.connected = True
-        print(f"[OPCUAClient] Connected to {self.endpoint}")
+        logger.info("Connected to %s", self.endpoint)
 
-    def disconnect(self):
+    def disconnect(self) -> None:
+        client, self._client = self._client, None
+        self.connected = False
+        self._nodes = {}
+
+        if client is None:
+            return
+
         try:
-            self.client.disconnect()
-        except Exception as e:
-            print(f"[OPCUAClient] Disconnect error: {e}")
-        finally:
-            self.connected = False
+            client.disconnect()
+        except CONNECTION_ERRORS as error:
+            logger.debug("The session was already closed: %r", error)
 
-    # ── Reading ──
+    def read_station(self) -> StationReading:
+        if self._client is None:
+            raise StationError("Not connected")
 
-    def read_node(self, name):
-        """Read one value. Returns None when the read fails."""
-        if name not in self.nodes:
-            return None
         try:
-            return self.nodes[name].get_value()
-        except Exception as e:
-            print(f"[OPCUAClient] Read error on '{name}': {e}")
-            return None
+            values = self._client.get_values([self._nodes[name] for name in READ_NODES])
+        except CONNECTION_ERRORS as error:
+            raise StationError(f"Could not read the station: {error!r}") from error
 
-    def read_all(self):
-        """
-        Read every status and measurement value.
-        Raises ConnectionError when the station state cannot be read.
-        """
-        status = self.read_node("Station_Status")
-        if status is None:
-            raise ConnectionError("Station status could not be read")
+        missing = [name for name, value in zip(READ_NODES, values, strict=True) if value is None]
 
-        data = {name: self.read_node(name) for name in READ_NODES if name != "Station_Status"}
-        data["Station_Status"] = status
-        data["Station_Status_Str"] = STATION_STATES.get(status, f"Unknown({status})")
-        return data
+        if missing:
+            raise StationError(f"The PLC has no value for {', '.join(missing)}")
 
-    def is_station_idle(self):
-        return self.read_node("Station_Status") == 0
+        return StationReading(*values)
 
-    # ── Writing ──
-
-    def write_node(self, name, value, variant_type):
-        if name not in self.nodes:
-            return False
-        try:
-            self.nodes[name].set_value(ua.DataValue(ua.Variant(value, variant_type)))
-            return True
-        except Exception as e:
-            print(f"[OPCUAClient] Write error on '{name}': {e}")
-            return False
-
-    def _pulse(self, name):
-        """Raise a bit briefly. The PLC reacts to the rising edge."""
-        raised = self.write_node(name, True, ua.VariantType.Boolean)
-        time.sleep(PULSE_SECONDS)
-        lowered = self.write_node(name, False, ua.VariantType.Boolean)
-        return raised and lowered
-
-    def dispatch_work_order(self, wo_id, upper_limit, lower_limit, default_diff):
+    def dispatch_work_order(self, wo_id: int, upper: float, lower: float, default_diff: float) -> None:
         """Write the order parameters, then trigger execution."""
-        written = self.write_node("Order_ID", wo_id, ua.VariantType.Int32)
-        written &= self.write_tolerance_limits(upper_limit, lower_limit, default_diff)
-        return written and self._pulse("Start_Order")
+        self._write("Order_ID", wo_id, ua.VariantType.Int32)
+        self._write("Upper_Limit", upper, ua.VariantType.Float)
+        self._write("Lower_Limit", lower, ua.VariantType.Float)
+        self._write("Default_Diff", default_diff, ua.VariantType.Float)
+        self._pulse("Start_Order")
 
-    def send_mes_ack(self):
+    def send_mes_ack(self) -> None:
         """Tell the PLC the result is stored, so it can release the carrier."""
-        return self._pulse("MES_Ack")
+        self._pulse("MES_Ack")
 
-    def write_tolerance_limits(self, upper, lower, default_diff):
-        written = self.write_node("Upper_Limit", float(upper), ua.VariantType.Float)
-        written &= self.write_node("Lower_Limit", float(lower), ua.VariantType.Float)
-        written &= self.write_node("Default_Diff", float(default_diff), ua.VariantType.Float)
-        return written
+    def _write(self, name: str, value: Any, variant_type: ua.VariantType) -> None:
+        if self._client is None:
+            raise StationError("Not connected")
+
+        try:
+            self._nodes[name].set_value(ua.DataValue(ua.Variant(value, variant_type)))
+        except CONNECTION_ERRORS as error:
+            raise StationError(f"Could not write {name}: {error!r}") from error
+
+    def _pulse(self, name: str) -> None:
+        """Raise a bit briefly. The PLC reacts to the rising edge."""
+        self._write(name, True, ua.VariantType.Boolean)
+        time.sleep(PULSE_SECONDS)
+        self._write(name, False, ua.VariantType.Boolean)

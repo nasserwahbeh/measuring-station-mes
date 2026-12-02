@@ -1,126 +1,131 @@
-"""
-OrderManager Module
-Creates production orders, generates work orders, schedules execution,
-manages order lifecycle, handles cancellation and re-prioritization.
-"""
-from .database_manager import DatabaseManager
-from .opcua_client import OPCUAClient
+"""Order lifecycle: creation, scheduling, dispatch, results and cancellation."""
+import logging
+import threading
+from dataclasses import dataclass
+from typing import Protocol
 
-DEFAULT_TOLERANCES = {
-    "upper_limit": 1.5,
-    "lower_limit": 0.5,
-    "default_diff": 1.0,
-}
+from .database_manager import DatabaseManager, Measurement
+from .opcua_client import StationError
 
-MEASURING_WORK_PLAN_ID = 9007
+logger = logging.getLogger(__name__)
+
+PRIORITIES = ("Low", "Normal", "High")
+LARGEST_QUANTITY = 100
+WORK_PLAN_ID = 9007
+
+
+class Station(Protocol):
+    """The part of OPCUAClient that orders need."""
+
+    def dispatch_work_order(self, wo_id: int, upper: float, lower: float, default_diff: float) -> None: ...
+
+
+@dataclass(frozen=True)
+class Tolerances:
+    """Accepted range of the difference between the two sensors, in millimetres."""
+
+    upper: float = 1.5
+    default: float = 1.0
+    lower: float = 0.5
+
+    def __post_init__(self) -> None:
+        if not self.upper > self.default > self.lower > 0:
+            raise ValueError("Tolerances must satisfy upper > default > lower > 0")
 
 
 class OrderManager:
-    def __init__(self, db: DatabaseManager, opcua: OPCUAClient):
-        self.db = db
-        self.opcua = opcua
-        self.current_wo_id = None
-        self.tolerances = dict(DEFAULT_TOLERANCES)
+    """Used by the dashboard and the station monitor, which run in different threads."""
 
-    def create_production_order(self, part_number, quantity, priority):
-        if quantity < 1 or quantity > 100:
-            raise ValueError("Quantity must be between 1 and 100")
-        if priority not in ('Low', 'Normal', 'High'):
-            raise ValueError("Priority must be Low, Normal, or High")
+    def __init__(self, db: DatabaseManager, station: Station) -> None:
+        self._db = db
+        self._station = station
+        self._lock = threading.RLock()
+        self._tolerances = Tolerances()
+        self._active: tuple[int, Tolerances] | None = None
 
-        order_id = self.db.insert_production_order(part_number, quantity, priority)
-        print(f"[OrderManager] Created production order {order_id}: "
-              f"part={part_number}, qty={quantity}, priority={priority}")
+    @property
+    def active_work_order(self) -> int | None:
+        with self._lock:
+            return self._active[0] if self._active else None
 
-        for _ in range(quantity):
-            wo_id = self.db.insert_work_order(order_id, MEASURING_WORK_PLAN_ID)
-            print(f"[OrderManager]   Generated work order {wo_id}")
+    def set_tolerances(self, tolerances: Tolerances) -> None:
+        """Applies from the next dispatched work order."""
+        with self._lock:
+            self._tolerances = tolerances
 
+        logger.info("New tolerances: %s", tolerances)
+
+    def create_production_order(self, part_number: int, quantity: int, priority: str) -> int:
+        if not 1 <= quantity <= LARGEST_QUANTITY:
+            raise ValueError(f"Quantity must be between 1 and {LARGEST_QUANTITY}")
+
+        if priority not in PRIORITIES:
+            raise ValueError(f"Priority must be one of {', '.join(PRIORITIES)}")
+
+        order_id = self._db.create_order(part_number, quantity, priority, WORK_PLAN_ID)
+        logger.info("Order %s: %s x part %s, %s priority", order_id, quantity, part_number, priority)
         return order_id
 
-    def get_next_work_order(self):
-        return self.db.get_next_scheduled_work_order()
+    def dispatch_next(self) -> int | None:
+        """Start the next work order. Call only while the station is idle."""
+        with self._lock:
+            if self._active:
+                return None
 
-    def try_dispatch(self):
-        if self.current_wo_id is not None:
-            return False
+            wo_id = self._db.get_next_work_order()
 
-        if not self.opcua.connected:
-            return False
+            if wo_id is None:
+                return None
 
-        if not self.opcua.is_station_idle():
-            return False
+            tolerances = self._tolerances
+            self._db.start_work_order(wo_id)
+            self._active = (wo_id, tolerances)
 
-        wo = self.get_next_work_order()
-        if wo is None:
-            return False
+        # Outside the lock, so a slow PLC does not hold up the dashboard.
+        try:
+            self._station.dispatch_work_order(wo_id, tolerances.upper, tolerances.lower, tolerances.default)
+        except StationError:
+            self.requeue_active()
+            raise
 
-        wo_id = wo['wo_id']
-        part_number = wo['part_number']
-
-        success = self.opcua.dispatch_work_order(
-            wo_id=wo_id,
-            upper_limit=self.tolerances['upper_limit'],
-            lower_limit=self.tolerances['lower_limit'],
-            default_diff=self.tolerances['default_diff'],
-        )
-
-        if success:
-            self.current_wo_id = wo_id
-            self.db.update_work_order_status(wo_id, 'In Progress')
-            self.db.update_production_order_status(wo['order_id'], 'In Progress')
-            print(f"[OrderManager] Dispatched WO {wo_id} (part {part_number})")
-            return True
-        else:
-            print(f"[OrderManager] Failed to dispatch WO {wo_id}")
-            return False
-
-    def on_measurement_complete(self, sensor1, sensor2, differential, pass_fail_bool):
-        if self.current_wo_id is None:
-            print("[OrderManager] WARNING: measurement complete but no active WO")
-            return
-
-        wo_id = self.current_wo_id
-        pass_fail = "Pass" if pass_fail_bool else "Fail"
-
-        self.db.insert_measurement_result(
-            wo_id=wo_id,
-            sensor1=sensor1,
-            sensor2=sensor2,
-            differential=differential,
-            upper_limit=self.tolerances['upper_limit'],
-            lower_limit=self.tolerances['lower_limit'],
-            pass_fail=pass_fail,
-        )
-
-        status = 'Complete' if pass_fail == 'Pass' else 'Failed'
-        self.db.update_work_order_status(wo_id, status)
-        self._complete_parent_if_finished(wo_id)
-
-        print(f"[OrderManager] WO {wo_id} -> {status} "
-              f"(S1={sensor1:.2f}, S2={sensor2:.2f}, Diff={differential:.2f}, {pass_fail})")
-
-        self.opcua.send_mes_ack()
-        self.current_wo_id = None
-
+        logger.info("Work order %s started", wo_id)
         return wo_id
 
-    def _complete_parent_if_finished(self, wo_id):
-        order_id = self.db.get_work_order(wo_id)['order_id']
-        self.db.complete_production_order_if_finished(order_id)
+    def requeue_active(self) -> None:
+        """Put the running work order back in the queue, when the station stopped without a result."""
+        with self._lock:
+            if self._active is None:
+                return
 
-    def cancel_work_order(self, wo_id):
-        """Cancel a pending or in-progress work order."""
-        self.db.cancel_work_order(wo_id)
-        self._complete_parent_if_finished(wo_id)
-        if self.current_wo_id == wo_id:
-            self.current_wo_id = None
-        print(f"[OrderManager] Cancelled WO {wo_id}")
+            logger.warning("Work order %s was interrupted and will be measured again", self._active[0])
+            self._db.requeue_interrupted_work_orders()
+            self._active = None
 
-    def set_tolerances(self, upper, lower, default_diff):
-        if upper <= default_diff or default_diff <= lower or lower <= 0:
-            raise ValueError("Must satisfy: upper > default > lower > 0")
-        self.tolerances['upper_limit'] = upper
-        self.tolerances['lower_limit'] = lower
-        self.tolerances['default_diff'] = default_diff
-        print(f"[OrderManager] Tolerances updated: upper={upper}, lower={lower}, diff={default_diff}")
+    def record_result(self, sensor1_mm: float, sensor2_mm: float, differential_mm: float) -> int | None:
+        """Close the running work order. Returns None when none is running, for example after a cancellation."""
+        with self._lock:
+            if self._active is None:
+                return None
+
+            wo_id, tolerances = self._active
+            measurement = Measurement(sensor1_mm, sensor2_mm, differential_mm, tolerances.upper, tolerances.lower)
+            self._db.finish_work_order(wo_id, measurement)
+            self._active = None
+
+        logger.info("Work order %s: %.2f mm, %s", wo_id, differential_mm, "pass" if measurement.is_pass else "fail")
+        return wo_id
+
+    def cancel_work_order(self, wo_id: int) -> bool:
+        """Returns False when the work order was already closed. The station finishes a cycle it has started."""
+        with self._lock:
+            is_cancelled = self._db.cancel_work_order(wo_id)
+
+            if is_cancelled and self.active_work_order == wo_id:
+                self._active = None
+
+        return is_cancelled
+
+    def clear_history(self) -> None:
+        with self._lock:
+            self._db.clear_history()
+            self._active = None

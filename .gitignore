@@ -7,3 +7,6 @@ __pycache__/
 *.db-wal
 *.zap16
 *.ap16
+*.egg-info/
+build/
+.mypy_cache/
